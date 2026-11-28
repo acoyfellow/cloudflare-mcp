@@ -183,6 +183,38 @@ describe('execute', () => {
     expect(uploads).toBe(1)
   })
 
+  it('seals Workers upload session handles in direct tools (?codemode=false) too', async () => {
+    const account = { id: '0123456789abcdef0123456789abcdef', name: 'Test' }
+    const token = await connectWithOAuth(BASELINE, account)
+    const mint = `/accounts/${account.id}/workers/scripts/site/assets-upload-session`
+    const uploadJwt = 'cfwau_direct-tool-secret'
+    server.use(
+      http.post(`${API_BASE}${mint}`, () =>
+        HttpResponse.json(cfSuccess({ jwt: uploadJwt, buckets: [['h1']] }))
+      )
+    )
+    const response = await exports.default.fetch(
+      modernMcpRequest(
+        token,
+        'tools/call',
+        {
+          name: 'workers_assets_upload_createSession',
+          arguments: {
+            path: { account_id: account.id, script_name: 'site' },
+            body: { manifest: { '/index.html': { hash: 'h1', size: 2 } } }
+          }
+        },
+        { url: `${MCP_URL}?codemode=false` }
+      )
+    )
+    const parsed = await parseMcpResult(response)
+    expect(parsed.result?.isError).not.toBe(true)
+    const text = toolText(parsed)
+    expect(text).not.toContain(uploadJwt)
+    const body = JSON.parse(text) as { result: { jwt: string } }
+    expect(body.result.jwt.startsWith('mcpau1.')).toBe(true)
+  })
+
   it('does not challenge a 401 when the connection holds an accepted scope', async () => {
     const token = await connectWithOAuth([...BASELINE, 'workers-kv-storage.write'])
     const response = await executeModern(token, CREATE_KV)

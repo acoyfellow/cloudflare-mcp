@@ -405,7 +405,9 @@ describe('execute: how headers are sent', () => {
 
   it.each([
     `http://${new URL(API_BASE).host}${new URL(API_BASE).pathname}/pages/assets/upload`,
-    `${new URL(API_BASE).origin}/other/v4a/pages/assets/upload`
+    `${new URL(API_BASE).origin}/other/v4a/pages/assets/upload`,
+    `${API_BASE}/%2e%2e/other/pages/assets/upload`,
+    `${API_BASE}/accounts/${ACCOUNT}/pages/projects/%`
   ])('does not send credentials outside the configured API base (%s)', async (url) => {
     let calls = 0
     server.use(
@@ -419,6 +421,91 @@ describe('execute: how headers are sent', () => {
     )
     expect(calls).toBe(0)
     expect(text).toContain('403')
+  })
+
+  it.each([
+    ['trailing slash', `/accounts/${ACCOUNT}/pages/projects/site/upload-token/`],
+    ['repeated slashes', `//accounts/${ACCOUNT}//pages/projects/site/upload-token`],
+    ['percent-encoded path', `/accounts/${ACCOUNT}/pages/projects/s%69te/upload%2Dtoken`],
+    ['uppercase account', `/accounts/${ACCOUNT.toUpperCase()}/pages/projects/site/upload-token`],
+    ['encoded dot segment', `/accounts/${ACCOUNT}/pages/projects/site/x/%2e%2e/upload-token`]
+  ])('still seals and canonicalizes a Pages mint with a %s', async (_, mintPath) => {
+    const uploadJwt = uploadToken()
+    const canonical = `/accounts/${ACCOUNT}/pages/projects/site/upload-token`
+    const { received, isError, text } = await run(
+      `async () => (await cloudflare.request({ method: "GET", path: ${JSON.stringify(mintPath)}, headers: { "X-Auth-Key": "secret", "X-Auth-Email": "a@example.test" } })).result.jwt`,
+      () => HttpResponse.json(cfSuccess({ jwt: uploadJwt }))
+    )
+    expect(isError, text).toBe(false)
+    expect(text.startsWith('mcpau1.')).toBe(true)
+    expect(text).not.toContain(uploadJwt)
+    expect(received).toHaveLength(1)
+    expect(received[0].path).toBe(canonical)
+    expect(received[0].headers.has('x-auth-key')).toBe(false)
+    expect(received[0].headers.has('x-auth-email')).toBe(false)
+  })
+
+  it('still seals and preserves the body on a non-canonical Workers mint path', async () => {
+    const uploadJwt = `cfwau_${uploadToken()}`
+    const canonical = `/accounts/${ACCOUNT}/workers/scripts/site/assets-upload-session`
+    const { received, isError, text } = await run(
+      `async () => (await cloudflare.request({ method: "POST", path: "${canonical}/", body: { manifest: { "/index.html": { hash: "h1", size: 2 } } } })).result.jwt`,
+      () => HttpResponse.json(cfSuccess({ jwt: uploadJwt, buckets: [['h1']] }))
+    )
+    expect(isError, text).toBe(false)
+    expect(text.startsWith('mcpau1.')).toBe(true)
+    expect(text).not.toContain(uploadJwt)
+    expect(received).toHaveLength(1)
+    expect(received[0].path).toBe(canonical)
+    expect(JSON.parse(received[0].text)).toEqual({
+      manifest: { '/index.html': { hash: 'h1', size: 2 } }
+    })
+  })
+
+  it('strips alternate credential headers on uploads and general requests', async () => {
+    const uploadJwt = uploadToken()
+    const mint = `/accounts/${ACCOUNT}/pages/projects/site/upload-token`
+    const { received, isError, text } = await run(
+      `async () => {
+        const authHeaders = {
+          "X-Auth-Key": "attacker-key",
+          "X-Auth-Email": "attacker@example.test",
+          "X-Auth-User-Service-Key": "v1.0-key",
+          Cookie: "session=abc",
+          "CF-Access-Client-Id": "id",
+          "CF-Access-Client-Secret": "secret"
+        };
+        await cloudflare.request({ method: "GET", path: "${PATH}", headers: { ...authHeaders, "cf-r2-jurisdiction": "eu" } });
+        const { result } = await cloudflare.request({ method: "GET", path: "${mint}" });
+        return cloudflare.request({ method: "POST", path: "/pages/assets/check-missing", headers: { ...authHeaders, Authorization: "Bearer " + result.jwt, "X-Custom": "dropped" }, body: { hashes: ["h1"] } });
+      }`,
+      ({ path }) => HttpResponse.json(cfSuccess(path === mint ? { jwt: uploadJwt } : []))
+    )
+    expect(isError, text).toBe(false)
+    expect(received).toHaveLength(3)
+    for (const header of [
+      'x-auth-key',
+      'x-auth-email',
+      'x-auth-user-service-key',
+      'cookie',
+      'cf-access-client-id',
+      'cf-access-client-secret'
+    ]) {
+      expect(received[0].headers.has(header), `general ${header}`).toBe(false)
+      expect(received[2].headers.has(header), `upload ${header}`).toBe(false)
+    }
+    expect(received[0].headers.get('cf-r2-jurisdiction')).toBe('eu')
+    expect(received[2].headers.has('x-custom')).toBe(false)
+  })
+
+  it('rejects minting an upload session for a different account than the active account', async () => {
+    const otherAccount = '1'.repeat(32)
+    const { received, isError, text } = await run(
+      `async () => cloudflare.request({ method: "GET", path: "/accounts/${otherAccount}/pages/projects/site/upload-token" })`
+    )
+    expect(received).toHaveLength(0)
+    expect(isError).toBe(true)
+    expect(text).toContain('request not sent')
   })
 
   it('does not follow an upload redirect to a different path', async () => {

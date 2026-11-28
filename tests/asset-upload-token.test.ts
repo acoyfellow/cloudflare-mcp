@@ -2,12 +2,19 @@ import { describe, expect, it } from 'vitest'
 import {
   assetUploadAuthorization,
   assetUploadIssuer,
-  bindAssetUploadResponse
+  bindAssetUploadResponse,
+  canonicalApiPath
 } from '../src/asset-upload-token'
 
 const account = '0123456789abcdef0123456789abcdef'
 const other = '1'.repeat(32)
-const context = { account, credential: 'mcp-credential', secret: 'test-secret'.repeat(4) }
+const resource = 'https://mcp.cloudflare.com/mcp'
+const context = {
+  account,
+  credential: 'mcp-credential',
+  resource,
+  secret: 'test-secret'.repeat(4)
+}
 const pages = '/pages/assets/upload'
 const workers = `/accounts/${account}/workers/assets/upload`
 const now = 1_800_000_000_000
@@ -22,15 +29,22 @@ function admit(auth?: string, path = pages, identity = context, method = 'POST',
   )
 }
 
-async function issue(product: 'pages' | 'workers', buckets?: string[][], jwt = raw) {
+async function issue(
+  product: 'pages' | 'workers',
+  buckets?: string[][],
+  jwt = raw,
+  status = 200,
+  identity = context
+) {
   const response = Response.json(
     { success: true, result: { jwt, buckets, other: 'preserved' } },
-    { headers: { etag: 'original' } }
+    { status, headers: { etag: 'original' } }
   )
-  const bound = await bindAssetUploadResponse(response, { product, account }, context, now)
+  const bound = await bindAssetUploadResponse(response, { product, account }, identity, now)
   const body = await bound.json<{ result: { jwt: string; other: string } }>()
   expect(body.result.other).toBe('preserved')
   expect(bound.headers.has('etag')).toBe(false)
+  expect(bound.headers.get('cache-control')).toBe('no-store')
   return body.result.jwt
 }
 
@@ -39,7 +53,7 @@ describe('asset upload credentials', () => {
     const handle = await issue('pages')
     expect(handle).not.toContain(raw)
     for (const path of [pages, '/pages/assets/check-missing', '/pages/assets/upsert-hashes']) {
-      expect(await admit(`Bearer ${handle}`, path)).toEqual({ token: raw })
+      expect(await admit(`Bearer ${handle}`, path)).toEqual({ token: raw, path })
     }
   })
 
@@ -49,14 +63,21 @@ describe('asset upload credentials', () => {
       undefined,
       `Bearer ${raw}`,
       `Bearer ${context.credential}`,
-      `Bearer ${handle.slice(0, -8)}`
+      `Bearer ${handle.slice(0, -8)}`,
+      'Bearer mcpau1.short',
+      'Bearer mcpau1.AAAA==='
     ])
-      expect(await admit(candidate)).toEqual({})
+      expect(await admit(candidate)).toEqual({ path: pages })
     const auth = `Bearer ${handle}`
-    expect(await admit(auth, workers)).toEqual({})
-    expect(await admit(auth, pages, { ...context, credential: 'different-credential' })).toEqual({})
-    expect(await admit(auth, pages, { ...context, account: other })).toEqual({})
-    expect(await admit(auth, pages, context, 'POST', now + 3_600_000)).toEqual({})
+    expect(await admit(auth, workers)).toEqual({ path: workers })
+    expect(await admit(auth, pages, { ...context, credential: 'different-credential' })).toEqual({
+      path: pages
+    })
+    expect(
+      await admit(auth, pages, { ...context, resource: 'https://staging.mcp.cloudflare.com/mcp' })
+    ).toEqual({ path: pages })
+    expect(await admit(auth, pages, { ...context, account: other })).toEqual({ path: pages })
+    expect(await admit(auth, pages, context, 'POST', now + 3_600_000)).toEqual({ path: pages })
     expect(await admit(auth, pages, context, 'GET')).toBeUndefined()
     expect(await admit(auth, '/user/tokens')).toBeUndefined()
   })
@@ -64,19 +85,51 @@ describe('asset upload credentials', () => {
   it('returns the original Workers bearer only for the issuing account; completion is not an upload bearer', async () => {
     const prefixed = 'cfwau_' + raw
     const auth = `Bearer ${await issue('workers', [['hash']], prefixed)}`
-    expect(await admit(auth, workers)).toEqual({ token: prefixed })
-    expect(await admit(auth, workers, { ...context, account: other })).toEqual({})
-    expect(await admit(auth, workers.replace(account, other))).toEqual({})
-    expect(await admit(auth, pages)).toEqual({})
+    expect(await admit(auth, workers)).toEqual({ token: prefixed, path: workers })
+    expect(await admit(auth, workers, { ...context, account: account.toUpperCase() })).toEqual({
+      token: prefixed,
+      path: workers
+    })
+    expect(await admit(auth, workers, { ...context, account: other })).toEqual({ path: workers })
+    expect(await admit(auth, workers.replace(account, other))).toEqual({
+      path: workers.replace(account, other)
+    })
+    expect(await admit(auth, pages)).toEqual({ path: pages })
     expect(await issue('workers', [], 'completion')).toBe('completion')
-    expect(await admit('Bearer completion', workers)).toEqual({})
+    expect(await admit('Bearer completion', workers)).toEqual({ path: workers })
   })
 
   it('does not extend an earlier expiry advertised by an issued JWT', async () => {
     const token = 'cfwau_header.' + btoa(JSON.stringify({ exp: now / 1000 + 10 })) + '.sig'
     const auth = `Bearer ${await issue('workers', [['hash']], token)}`
-    expect(await admit(auth, workers)).toEqual({ token })
-    expect(await admit(auth, workers, context, 'POST', now + 10_000)).toEqual({})
+    expect(await admit(auth, workers)).toEqual({ token, path: workers })
+    expect(await admit(auth, workers, context, 'POST', now + 10_000)).toEqual({ path: workers })
+  })
+
+  it('seals any 2xx mint status, handles large tokens, and checks active account at mint time', async () => {
+    const handle202 = await issue('pages', undefined, raw, 202)
+    expect(handle202.startsWith('mcpau1.')).toBe(true)
+    expect(await admit(`Bearer ${handle202}`)).toEqual({ token: raw, path: pages })
+
+    const large = 'x'.repeat(16_384)
+    const largeHandle = await issue('pages', undefined, large)
+    expect(await admit(`Bearer ${largeHandle}`)).toEqual({ token: large, path: pages })
+
+    const upperContext = { ...context, account: account.toUpperCase() }
+    const upperHandle = await issue('pages', undefined, raw, 200, upperContext)
+    expect(await admit(`Bearer ${upperHandle}`, pages, upperContext)).toEqual({
+      token: raw,
+      path: pages
+    })
+
+    const mismatch = Response.json({ success: true, result: { jwt: raw } })
+    await expect(
+      bindAssetUploadResponse(
+        mismatch,
+        { product: 'pages', account },
+        { ...context, account: other }
+      )
+    ).rejects.toThrow(/active account/)
   })
 
   it.each([
@@ -90,17 +143,58 @@ describe('asset upload credentials', () => {
     expect(await admit(`Bearer ${await issue('pages')}`, path)).toBeUndefined()
   })
 
-  it('recognizes only canonical successful mint operations', async () => {
-    const path = `/accounts/${account}/pages/projects/demo/upload-token`
-    expect(assetUploadIssuer('GET', path)).toEqual({ product: 'pages', account })
-    expect(assetUploadIssuer('POST', path)).toBeUndefined()
-    expect(assetUploadIssuer('GET', path + '/extra')).toBeUndefined()
+  it('canonicalizes non-canonical mint and upload paths and rejects traversal outside the API base', async () => {
+    const canonicalPages = `/accounts/${account}/pages/projects/demo/upload-token`
+    const canonicalWorkers = `/accounts/${account}/workers/scripts/demo/assets-upload-session`
+    const canonicalWfp = `/accounts/${account}/workers/dispatch/namespaces/ns/scripts/demo/assets-upload-session`
+
+    for (const variant of [
+      canonicalPages,
+      `${canonicalPages}/`,
+      `//accounts/${account}//pages/projects/demo/upload-token`,
+      `/accounts/${account.toUpperCase()}/pages/projects/demo/upload-token`,
+      `/accounts/${account}/pages/projects/d%65mo/upload%2Dtoken`,
+      `/accounts/${account}/pages/projects/demo/foo/%2e%2e/upload-token`
+    ]) {
+      expect(assetUploadIssuer('GET', variant)).toEqual({
+        product: 'pages',
+        account,
+        path: canonicalPages
+      })
+    }
+
+    for (const variant of [
+      canonicalWorkers,
+      `${canonicalWorkers}/`,
+      `//accounts/${account}/workers//scripts/demo/assets%2Dupload-session`,
+      `/accounts/${account.toUpperCase()}/workers/scripts/d%65mo/assets-upload-session`
+    ]) {
+      expect(assetUploadIssuer('POST', variant)).toEqual({
+        product: 'workers',
+        account,
+        path: canonicalWorkers
+      })
+    }
+
+    expect(assetUploadIssuer('POST', canonicalWfp)).toEqual({
+      product: 'workers',
+      account,
+      path: canonicalWfp
+    })
+    expect(assetUploadIssuer('POST', canonicalPages)).toBeUndefined()
+    expect(assetUploadIssuer('GET', canonicalPages + '/extra')).toBeUndefined()
+
+    const handle = await issue('pages')
+    for (const variant of ['/pages/assets/upload/', '//pages/assets/uplo%61d']) {
+      expect(await admit(`Bearer ${handle}`, variant)).toEqual({ token: raw, path: pages })
+    }
+
+    expect(canonicalApiPath('/client/v4/%2e%2e/other', '/client/v4')).toBeUndefined()
+    expect(canonicalApiPath('/client/v4/accounts/%', '/client/v4')).toBeUndefined()
     expect(
-      assetUploadIssuer(
-        'POST',
-        `/accounts/${account}/workers/dispatch/namespaces/ns/scripts/demo/assets-upload-session`
-      )
-    ).toEqual({ product: 'workers', account })
+      canonicalApiPath(`/client/v4/%2e%2e/%2e%2e/client/v4${canonicalPages}`, '/client/v4')
+    ).toBe(canonicalPages)
+
     const refusal = new Response(null, { status: 403 })
     expect(await bindAssetUploadResponse(refusal, { product: 'pages', account }, context)).toBe(
       refusal

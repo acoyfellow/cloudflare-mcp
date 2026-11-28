@@ -21,9 +21,12 @@ import { MISSING_SCOPE_HEADER, REFUSAL_HINT_HEADER, reviewResponse } from '../ap
 import { policyRefusalHint, sameSubscription, subscriptionCreate } from '../policy-guards'
 import type { SubscriptionKey } from '../policy-guards'
 import {
+  ALLOWED_ASSET_HEADERS,
+  STRIPPED_AUTH_HEADERS,
   assetUploadAuthorization,
   assetUploadIssuer,
-  bindAssetUploadResponse
+  bindAssetUploadResponse,
+  canonicalApiPath
 } from '../asset-upload-token'
 import {
   DECLINED_HINT,
@@ -109,10 +112,11 @@ export class GlobalOutbound extends WorkerEntrypoint<Env, GlobalOutboundProps> {
     const apiBase = new URL(this.env.CLOUDFLARE_API_BASE)
     const requested = new URL(request.url)
     const basePath = apiBase.pathname.replace(/\/$/, '')
-    if (
-      requested.origin !== apiBase.origin ||
-      (requested.pathname !== basePath && !requested.pathname.startsWith(`${basePath}/`))
-    ) {
+    const path =
+      requested.origin === apiBase.origin
+        ? canonicalApiPath(requested.pathname, basePath)
+        : undefined
+    if (path === undefined) {
       return new Response('Forbidden: request is outside the Cloudflare API base URL.', {
         status: 403,
         headers: { [NOT_SENT_HEADER]: '1' }
@@ -136,14 +140,20 @@ export class GlobalOutbound extends WorkerEntrypoint<Env, GlobalOutboundProps> {
         }
       )
     }
-    const path = requested.pathname.slice(basePath.length)
     const { apiToken } = this.ctx.props
     const uploadContext = {
       secret: this.env.MCP_COOKIE_ENCRYPTION_KEY,
       credential: this.ctx.props.uploadCredential,
+      resource: this.env.MCP_RESOURCE,
       account: this.ctx.props.accountId
     }
     const issuer = assetUploadIssuer(request.method, path)
+    if (issuer && uploadContext.account && uploadContext.account.toLowerCase() !== issuer.account) {
+      return new Response(
+        'This upload session targets a different account than the active account_id. Pass the matching account_id or omit it to use a different account.',
+        { status: 403, headers: { [NOT_SENT_HEADER]: '1' } }
+      )
+    }
     const upload = await assetUploadAuthorization(request, path, uploadContext)
     if (
       upload &&
@@ -161,14 +171,28 @@ export class GlobalOutbound extends WorkerEntrypoint<Env, GlobalOutboundProps> {
     const headers = new Headers([
       ...[...request.headers].filter(([name]) => {
         const lower = name.toLowerCase()
-        return issuer ? lower === 'content-type' || lower === 'accept' : lower !== 'authorization'
+        return issuer || upload
+          ? ALLOWED_ASSET_HEADERS.has(lower)
+          : !STRIPPED_AUTH_HEADERS.has(lower)
       }),
       ['Authorization', `Bearer ${upload?.token ?? apiToken}`]
     ])
-    const authedRequest = new Request(request, {
-      headers,
-      redirect: upload || issuer ? 'manual' : request.redirect
-    })
+    const canonicalPath = issuer?.path ?? upload?.path
+    const outboundUrl = canonicalPath
+      ? `${apiBase.origin}${basePath}${canonicalPath}${requested.search}`
+      : request.url
+    const authedRequest =
+      outboundUrl === request.url
+        ? new Request(request, {
+            headers,
+            redirect: upload || issuer ? 'manual' : request.redirect
+          })
+        : new Request(outboundUrl, {
+            method: request.method,
+            headers,
+            body: request.method === 'GET' || request.method === 'HEAD' ? undefined : request.body,
+            redirect: 'manual'
+          })
     // No 429 is retried here: the sandbox waits out rate limits, where the wait
     // holds back the run's other requests and counts against its wait budget.
     const response = await fetchWithRetry(authedRequest, undefined, {
@@ -184,10 +208,11 @@ export class GlobalOutbound extends WorkerEntrypoint<Env, GlobalOutboundProps> {
 
     // What the response's rate limits ask of the run: the sandbox holds its
     // next requests back for it, and tells the agent about a 429.
+    const responsePath = canonicalPath ?? path
     const result = issuer
       ? await bindAssetUploadResponse(response, issuer, uploadContext)
       : response
-    const noticed = await withRateLimitNotice(result, request.method, path)
+    const noticed = await withRateLimitNotice(result, request.method, responsePath)
     if (upload) {
       return noticed
     }
@@ -195,7 +220,7 @@ export class GlobalOutbound extends WorkerEntrypoint<Env, GlobalOutboundProps> {
     // Cloudflare's 401/403 bodies don't say why, and some lists come back empty
     // instead of refused. Report both as refusals with an explanation the
     // sandbox puts in the error it throws, so it survives the code catching it.
-    return reviewResponse(noticed, this.ctx.props.connection, request.method, path)
+    return reviewResponse(noticed, this.ctx.props.connection, request.method, responsePath)
   }
 }
 

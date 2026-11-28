@@ -87,9 +87,17 @@ export function createServer(
   }
   if (!codemode) {
     const formatResult = truncateToolResult ? truncateResponse : stringifyResponse
-    registerForgeTools(server, props, formatResult, connection, scopeChallenge, {
-      outputSchema: experimentalOutputSchema
-    })
+    registerForgeTools(
+      server,
+      props,
+      formatResult,
+      connection,
+      scopeChallenge,
+      uploadCredential ?? props.accessToken,
+      {
+        outputSchema: experimentalOutputSchema
+      }
+    )
     return server
   }
 
