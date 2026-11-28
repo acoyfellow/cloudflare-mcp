@@ -284,6 +284,19 @@ describe('execute: R2 buckets in a jurisdiction (#278)', () => {
 describe('execute: how headers are sent', () => {
   const PATH = `/accounts/${ACCOUNT}/r2/buckets`
 
+  it('rejects multiple Authorization values on asset uploads without forwarding the request', async () => {
+    const { received, isError } = await run(
+      `async () => {
+        const headers = new Headers();
+        headers.append('Authorization', 'Bearer ${uploadToken()}');
+        headers.append('Authorization', 'Bearer ${uploadToken()}');
+        return cloudflare.request({ method: 'POST', path: '/pages/assets/check-missing', headers, body: { hashes: [] } });
+      }`
+    )
+    expect(isError).toBe(true)
+    expect(received).toHaveLength(0)
+  })
+
   it("always sends the session's token, whatever Authorization the code names", async () => {
     const received = await send(
       `method: "GET", path: "${PATH}", headers: { Authorization: "Bearer someone-else", "cf-r2-jurisdiction": "eu" }`
@@ -353,7 +366,7 @@ describe('execute: how headers are sent', () => {
         const { result } = await cloudflare.request({ method: "POST", path: "${script}/assets-upload-session", body: { manifest: { "/index.html": { hash: "file-hash", size: 2 } } } });
         const form = new FormData();
         form.append("file-hash", new Blob(["aGk="], { type: "text/html" }), "file-hash");
-        const response = await fetch("${API_BASE}${upload}?base64=true", { method: "POST", headers: { authorization: "Bearer " + result.jwt }, body: form });
+        const response = await fetch("${API_BASE}${upload}?base64=true", { method: "POST", headers: { authorization: "bEaReR   " + result.jwt }, body: form });
         if (!response.ok) throw new Error("Upload failed: " + response.status);
         const { result: completion } = await response.json();
         const version = new FormData();

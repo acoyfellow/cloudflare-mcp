@@ -56,7 +56,7 @@ export function assetUploadAuthorization(
   if (request.method !== 'POST' || !isAssetUploadPath(path)) {
     return undefined
   }
-  const match = /^Bearer (\S+)$/.exec(request.headers.get('authorization') ?? '')
+  const match = /^Bearer +([^\s,]+)$/i.exec(request.headers.get('authorization') ?? '')
   const token = match?.[1]
   return token && token !== sessionToken && isUnexpiredJwt(token, nowSeconds) ? { token } : {}
 }
