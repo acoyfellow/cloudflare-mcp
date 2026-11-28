@@ -49,7 +49,11 @@ type Respond = (received: Received, count: number) => Response
  * Run `code` in `execute`. Every request it makes to the API is recorded and
  * answered by `respond`, or with an empty success envelope.
  */
-async function run(code: string, respond: Respond = () => HttpResponse.json(cfSuccess({}))) {
+async function run(
+  code: string,
+  respond: Respond = () => HttpResponse.json(cfSuccess({})),
+  args: { account_id?: string } = {}
+) {
   const received: Received[] = []
   server.use(
     http.all(`${API_BASE}/*`, async ({ request }) => {
@@ -69,7 +73,7 @@ async function run(code: string, respond: Respond = () => HttpResponse.json(cfSu
   )
   // Registered last, so the identity probe's GET /user and GET /accounts win.
   mockIdentityProbe({ accounts: [{ id: ACCOUNT, name: 'Acc' }] })
-  const result = await callTool(API_TOKEN, 'execute', { code })
+  const result = await callTool(API_TOKEN, 'execute', { code, ...args })
   return { received, text: toolText(result), isError: Boolean(result.result?.isError) }
 }
 
@@ -393,7 +397,7 @@ describe('execute: how headers are sent', () => {
     ['missing', ''],
     ['not minted by this connection', `headers: { Authorization: "Bearer ${uploadToken()}" },`],
     ['malformed', 'headers: { Authorization: "Bearer not-an-upload-token" },'],
-    ['expired', `headers: { Authorization: "Bearer ${uploadToken('expired', -120)}" },`]
+    ['raw expired', `headers: { Authorization: "Bearer ${uploadToken('expired', -120)}" },`]
   ])('does not send an asset upload with a %s JWT', async (_, headers) => {
     const { received, text, isError } = await run(
       `async () => cloudflare.request({ method: "POST", path: "/pages/assets/check-missing", ${headers} body: { hashes: ["a"] } })`
@@ -401,6 +405,20 @@ describe('execute: how headers are sent', () => {
     expect(received).toHaveLength(0)
     expect(isError).toBe(true)
     expect(text).toContain('upload JWT')
+  })
+
+  it('does not send an asset upload with a minted handle whose upstream JWT is already expired', async () => {
+    const mint = `/accounts/${ACCOUNT}/pages/projects/site/upload-token`
+    const { received, text, isError } = await run(
+      `async () => {
+        const { result } = await cloudflare.request({ method: "GET", path: "${mint}" });
+        return cloudflare.request({ method: "POST", path: "/pages/assets/check-missing", headers: { Authorization: "Bearer " + result.jwt }, body: { hashes: ["a"] } });
+      }`,
+      () => HttpResponse.json(cfSuccess({ jwt: uploadToken('expired', -120) }))
+    )
+    expect(received.map(({ path }) => path)).toEqual([mint])
+    expect(isError).toBe(true)
+    expect(text).toContain('request not sent')
   })
 
   it.each([
@@ -498,6 +516,54 @@ describe('execute: how headers are sent', () => {
     expect(received[2].headers.has('x-custom')).toBe(false)
   })
 
+  it('still seals a Workers mint path with an encoded percent sign without double-decoding', async () => {
+    const uploadJwt = `cfwau_${uploadToken()}`
+    const path = `/accounts/${ACCOUNT}/workers/dispatch/namespaces/team%251/scripts/site/assets-upload-session`
+    const { received, isError, text } = await run(
+      `async () => (await cloudflare.request({ method: "POST", path: "${path}", headers: { "X-Auth-Key": "secret" }, body: { manifest: {} } })).result.jwt`,
+      () => HttpResponse.json(cfSuccess({ jwt: uploadJwt, buckets: [['h1']] }))
+    )
+    expect(isError, text).toBe(false)
+    expect(text.startsWith('mcpau1.')).toBe(true)
+    expect(text).not.toContain(uploadJwt)
+    expect(received).toHaveLength(1)
+    expect(received[0].path).toBe(path)
+    expect(received[0].headers.has('x-auth-key')).toBe(false)
+  })
+
+  it('surfaces HTTP 200 Cloudflare failure envelopes on mint endpoints', async () => {
+    const mint = `/accounts/${ACCOUNT}/pages/projects/site/upload-token`
+    const { isError, text } = await run(
+      `async () => cloudflare.request({ method: "GET", path: "${mint}" })`,
+      () =>
+        HttpResponse.json(cfError([{ code: 8000007, message: 'Project not found' }]), {
+          status: 200,
+          headers: { 'cf-ray': '8f00000000000001-SJC' }
+        })
+    )
+    expect(isError).toBe(true)
+    expect(text).toContain('8000007')
+    expect(text).toContain('Project not found')
+    expect(text).toContain('8f00000000000001-SJC')
+  })
+
+  it('returns HTTP 502 with cf-ray when a 2xx mint response cannot be sealed', async () => {
+    const mint = `/accounts/${ACCOUNT}/pages/projects/site/upload-token`
+    const { isError, text } = await run(
+      `async () => cloudflare.request({ method: "GET", path: "${mint}" })`,
+      () =>
+        new HttpResponse('{"jwt":"secret-raw-token"', {
+          status: 200,
+          headers: { 'content-type': 'application/json', 'cf-ray': '8f00000000000002-SJC' }
+        })
+    )
+    expect(isError).toBe(true)
+    expect(text).toContain('HTTP 502')
+    expect(text).toContain('8f00000000000002-SJC')
+    expect(text).toContain('Unexpected asset upload session response')
+    expect(text).not.toContain('secret-raw-token')
+  })
+
   it('rejects minting an upload session for a different account than the active account', async () => {
     const otherAccount = '1'.repeat(32)
     const { received, isError, text } = await run(
@@ -506,6 +572,22 @@ describe('execute: how headers are sent', () => {
     expect(received).toHaveLength(0)
     expect(isError).toBe(true)
     expect(text).toContain('request not sent')
+
+    const uploadJwt = uploadToken()
+    const allowed = await run(
+      `async () => {
+        const { result } = await cloudflare.request({ method: "GET", path: "/accounts/${otherAccount}/pages/projects/site/upload-token" });
+        return cloudflare.request({ method: "POST", path: "/pages/assets/check-missing", headers: { Authorization: "Bearer " + result.jwt }, body: { hashes: ["h1"] } });
+      }`,
+      ({ path }) =>
+        HttpResponse.json(cfSuccess(path.endsWith('/upload-token') ? { jwt: uploadJwt } : ['h1'])),
+      { account_id: otherAccount }
+    )
+    expect(allowed.isError, allowed.text).toBe(false)
+    expect(allowed.received.map(({ path }) => path)).toEqual([
+      `/accounts/${otherAccount}/pages/projects/site/upload-token`,
+      '/pages/assets/check-missing'
+    ])
   })
 
   it('does not follow an upload redirect to a different path', async () => {

@@ -59,15 +59,18 @@ describe('asset upload credentials', () => {
 
   it('refuses missing, external, tampered, expired and differently scoped credentials', async () => {
     const handle = await issue('pages')
+    const emptyCiphertext = 'Bearer mcpau1.' + btoa('\0'.repeat(28))
     for (const candidate of [
       undefined,
       `Bearer ${raw}`,
       `Bearer ${context.credential}`,
       `Bearer ${handle.slice(0, -8)}`,
       'Bearer mcpau1.short',
-      'Bearer mcpau1.AAAA==='
+      'Bearer mcpau1.AAAA===',
+      emptyCiphertext
     ])
       expect(await admit(candidate)).toEqual({ path: pages })
+    expect(await admit(`bearer ${handle}`, pages)).toEqual({ token: raw, path: pages })
     const auth = `Bearer ${handle}`
     expect(await admit(auth, workers)).toEqual({ path: workers })
     expect(await admit(auth, pages, { ...context, credential: 'different-credential' })).toEqual({
@@ -96,7 +99,9 @@ describe('asset upload credentials', () => {
     })
     expect(await admit(auth, pages)).toEqual({ path: pages })
     expect(await issue('workers', [], 'completion')).toBe('completion')
+    expect(await issue('workers', [[]], 'completion-nested')).toBe('completion-nested')
     expect(await admit('Bearer completion', workers)).toEqual({ path: workers })
+    expect(await admit('Bearer completion-nested', workers)).toEqual({ path: workers })
   })
 
   it('does not extend an earlier expiry advertised by an issued JWT', async () => {
@@ -130,6 +135,38 @@ describe('asset upload credentials', () => {
         { ...context, account: other }
       )
     ).rejects.toThrow(/active account/)
+
+    const textJson = new Response(JSON.stringify({ success: true, result: { jwt: raw } }), {
+      status: 200,
+      headers: { 'content-type': 'text/plain' }
+    })
+    const resealed = await bindAssetUploadResponse(textJson, { product: 'pages', account }, context)
+    expect(resealed.headers.get('content-type')).toContain('application/json')
+
+    const apiFailure = Response.json({
+      success: false,
+      errors: [{ code: 10000, message: 'failed' }],
+      messages: [],
+      result: null
+    })
+    const forwardedFailure = await bindAssetUploadResponse(
+      apiFailure,
+      { product: 'pages', account },
+      context
+    )
+    expect(forwardedFailure.status).toBe(200)
+    expect(forwardedFailure.headers.get('cache-control')).toBe('no-store')
+    expect(await forwardedFailure.json()).toEqual({
+      success: false,
+      errors: [{ code: 10000, message: 'failed' }],
+      messages: [],
+      result: null
+    })
+
+    const suspiciousFailure = Response.json({ success: false, result: { jwt: raw } })
+    await expect(
+      bindAssetUploadResponse(suspiciousFailure, { product: 'pages', account }, context)
+    ).rejects.toThrow(/Unexpected asset upload session response/)
   })
 
   it.each([
@@ -194,6 +231,27 @@ describe('asset upload credentials', () => {
     expect(
       canonicalApiPath(`/client/v4/%2e%2e/%2e%2e/client/v4${canonicalPages}`, '/client/v4')
     ).toBe(canonicalPages)
+    expect(
+      canonicalApiPath(`/client/v4/accounts/${account}/ai/run/@cf/meta/llama`, '/client/v4')
+    ).toBe(`/accounts/${account}/ai/run/@cf/meta/llama`)
+
+    const pctNamespace = `/accounts/${account}/workers/dispatch/namespaces/team%251/scripts/demo/assets-upload-session`
+    const pctPath = canonicalApiPath(`/client/v4${pctNamespace}`, '/client/v4')
+    expect(pctPath).toBe(pctNamespace)
+    expect(assetUploadIssuer('POST', pctPath!)).toEqual({
+      product: 'workers',
+      account,
+      path: pctNamespace
+    })
+
+    const pct20Namespace = `/accounts/${account}/workers/dispatch/namespaces/team%2520a/scripts/demo/assets-upload-session`
+    const pct20Path = canonicalApiPath(`/client/v4${pct20Namespace}`, '/client/v4')
+    expect(pct20Path).toBe(pct20Namespace)
+    expect(assetUploadIssuer('POST', pct20Path!)).toEqual({
+      product: 'workers',
+      account,
+      path: pct20Namespace
+    })
 
     const refusal = new Response(null, { status: 403 })
     expect(await bindAssetUploadResponse(refusal, { product: 'pages', account }, context)).toBe(

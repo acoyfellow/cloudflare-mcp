@@ -15,7 +15,7 @@ const MAX_HANDLE_LENGTH = 32_768
 const MAX_MINT_RESPONSE_BYTES = 8 * 1024 * 1024
 const GCM_IV_BYTES = 12
 const GCM_TAG_BYTES = 16
-const MIN_SEALED_BYTES = GCM_IV_BYTES + GCM_TAG_BYTES
+const MIN_SEALED_BYTES = GCM_IV_BYTES + GCM_TAG_BYTES + 1
 
 /** Credential-bearing headers stripped from proxied Cloudflare API requests. */
 export const STRIPPED_AUTH_HEADERS: ReadonlySet<string> = new Set([
@@ -43,11 +43,28 @@ const MintResponse = z.looseObject({
     buckets: z.array(z.array(z.string())).optional()
   })
 })
+const MintFailureResponse = z.looseObject({
+  success: z.literal(false),
+  result: z.null().optional()
+})
 const JwtExpiry = z.object({ exp: z.number().finite() })
 
-function resolveSegments(path: string): string {
+function normalizeSegments(path: string): Array<string> | undefined {
+  let decoded: string
+  try {
+    decoded = decodeURIComponent(path)
+  } catch {
+    return undefined
+  }
+  const normalized = decoded.replaceAll('\\', '/')
+  if (normalized === '') {
+    return []
+  }
+  if (!normalized.startsWith('/')) {
+    return undefined
+  }
   const segments: Array<string> = []
-  for (const segment of path.split('/')) {
+  for (const segment of normalized.split('/')) {
     if (segment === '' || segment === '.') {
       continue
     }
@@ -57,40 +74,42 @@ function resolveSegments(path: string): string {
       segments.push(segment)
     }
   }
-  return `/${segments.join('/')}`
+  return segments
 }
 
 function normalizePath(path: string): string | undefined {
-  let decoded: string
-  try {
-    decoded = decodeURIComponent(path)
-  } catch {
+  const segments = normalizeSegments(path)
+  if (!segments) {
     return undefined
   }
-  const normalized = decoded.replaceAll('\\', '/')
-  if (normalized === '') {
-    return ''
-  }
-  if (!normalized.startsWith('/')) {
-    return undefined
-  }
-  return resolveSegments(normalized)
+  return segments.length === 0 ? '' : `/${segments.join('/')}`
+}
+
+function encodePathSegment(segment: string): string {
+  return encodeURIComponent(segment).replaceAll(/%[0-9A-F]{2}/g, (hex) => {
+    const char = String.fromCharCode(Number.parseInt(hex.slice(1), 16))
+    return /^[!$&'()*+,;=:@]$/.test(char) ? char : hex
+  })
 }
 
 /**
  * Decode and resolve dot-segments on `pathname` and verify it stays within `basePath`.
- * Returns the normalized path relative to `basePath`, or `undefined` if unreadable or outside `basePath`.
+ * Returns the canonicalized path relative to `basePath` (with segments re-encoded so downstream
+ * single-pass decoding never double-decodes `%`), or `undefined` if unreadable or outside `basePath`.
  */
 export function canonicalApiPath(pathname: string, basePath: string): string | undefined {
-  const normalizedBase = basePath.replace(/\/$/, '')
-  const resolved = normalizePath(pathname)
+  const baseSegments = normalizeSegments(basePath)
+  const resolved = normalizeSegments(pathname)
   if (
-    resolved === undefined ||
-    (resolved !== normalizedBase && !resolved.startsWith(`${normalizedBase}/`))
+    !baseSegments ||
+    !resolved ||
+    resolved.length < baseSegments.length ||
+    !baseSegments.every((segment, index) => resolved[index] === segment)
   ) {
     return undefined
   }
-  return resolved.slice(normalizedBase.length)
+  const remainder = resolved.slice(baseSegments.length)
+  return remainder.length === 0 ? '' : `/${remainder.map(encodePathSegment).join('/')}`
 }
 
 function encodeBase64(bytes: Uint8Array): string {
@@ -214,18 +233,36 @@ export async function bindAssetUploadResponse(
   if (contextAccount && contextAccount !== issuerAccount) {
     throw new Error('Asset upload account does not match the active account')
   }
-  const body = await readJson(response, MAX_MINT_RESPONSE_BYTES)
-  const mint = MintResponse.safeParse(body)
+  let body: unknown
+  try {
+    body = await readJson(response, MAX_MINT_RESPONSE_BYTES)
+  } catch {
+    throw new Error('Unexpected asset upload session response')
+  }
   const headers = new Headers(response.headers)
-  for (const name of ['Content-Length', 'Content-Encoding', 'ETag', 'Content-MD5', 'Digest']) {
+  for (const name of [
+    'Content-Length',
+    'Content-Encoding',
+    'Content-Type',
+    'ETag',
+    'Content-MD5',
+    'Digest'
+  ]) {
     headers.delete(name)
   }
   headers.set('Cache-Control', 'no-store')
   const init = { status: response.status, headers }
+  if (MintFailureResponse.safeParse(body).success) {
+    return Response.json(body, init)
+  }
+  const mint = MintResponse.safeParse(body)
   if (!mint.success || (issuer.product === 'workers' && !mint.data.result.buckets)) {
     throw new Error('Unexpected asset upload session response')
   }
-  if (issuer.product === 'workers' && mint.data.result.buckets?.length === 0) {
+  if (
+    issuer.product === 'workers' &&
+    mint.data.result.buckets?.every((bucket) => bucket.length === 0)
+  ) {
     return Response.json(body, init)
   }
   const iv = crypto.getRandomValues(new Uint8Array(GCM_IV_BYTES))
@@ -261,7 +298,7 @@ export async function assetUploadAuthorization(
   if (!scope) {
     return undefined
   }
-  const match = /^Bearer (\S+)$/.exec(request.headers.get('authorization') ?? '')
+  const match = /^Bearer (\S+)$/i.exec(request.headers.get('authorization') ?? '')
   const token = match?.[1]
   const encoded = token?.startsWith(PREFIX) ? token.slice(PREFIX.length) : undefined
   if (

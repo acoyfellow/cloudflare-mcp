@@ -150,7 +150,7 @@ export class GlobalOutbound extends WorkerEntrypoint<Env, GlobalOutboundProps> {
     const issuer = assetUploadIssuer(request.method, path)
     if (issuer && uploadContext.account && uploadContext.account.toLowerCase() !== issuer.account) {
       return new Response(
-        'This upload session targets a different account than the active account_id. Pass the matching account_id or omit it to use a different account.',
+        'This upload session targets a different account than the active account_id. Pass the matching account_id to target that account.',
         { status: 403, headers: { [NOT_SENT_HEADER]: '1' } }
       )
     }
@@ -209,9 +209,21 @@ export class GlobalOutbound extends WorkerEntrypoint<Env, GlobalOutboundProps> {
     // What the response's rate limits ask of the run: the sandbox holds its
     // next requests back for it, and tells the agent about a 429.
     const responsePath = canonicalPath ?? path
-    const result = issuer
-      ? await bindAssetUploadResponse(response, issuer, uploadContext)
-      : response
+    let result = response
+    if (issuer) {
+      try {
+        result = await bindAssetUploadResponse(response, issuer, uploadContext)
+      } catch (error) {
+        const errorHeaders = new Headers({ 'Cache-Control': 'no-store' })
+        const ray = response.headers.get('cf-ray')
+        if (ray) {
+          errorHeaders.set('cf-ray', ray)
+        }
+        const message =
+          error instanceof Error ? error.message : 'Unexpected asset upload session response'
+        return new Response(message, { status: 502, headers: errorHeaders })
+      }
+    }
     const noticed = await withRateLimitNotice(result, request.method, responsePath)
     if (upload) {
       return noticed
