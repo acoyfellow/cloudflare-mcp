@@ -20,7 +20,11 @@ import { authorize, explainRefusal, isCatalogScope } from '../api-permissions'
 import { MISSING_SCOPE_HEADER, REFUSAL_HINT_HEADER, reviewResponse } from '../api-refusals'
 import { policyRefusalHint, sameSubscription, subscriptionCreate } from '../policy-guards'
 import type { SubscriptionKey } from '../policy-guards'
-import { assetUploadAuthorization } from '../asset-upload-token'
+import {
+  assetUploadAuthorization,
+  assetUploadIssuer,
+  bindAssetUploadResponse
+} from '../asset-upload-token'
 import {
   DECLINED_HINT,
   NEEDS_CONFIRMATION_HEADER,
@@ -83,6 +87,8 @@ type Execution = z.infer<typeof Evaluation>
 
 type GlobalOutboundProps = {
   apiToken: string
+  uploadCredential: string
+  accountId?: string
   fetchWithRetryCaller: string
   connection: Connection
   /** The subscription the user confirmed for this run, the one chargeable write it may send. */
@@ -132,8 +138,17 @@ export class GlobalOutbound extends WorkerEntrypoint<Env, GlobalOutboundProps> {
     }
     const path = requested.pathname.slice(basePath.length)
     const { apiToken } = this.ctx.props
-    const upload = assetUploadAuthorization(request, path, apiToken)
-    if (upload && !upload.token) {
+    const uploadContext = {
+      secret: this.env.MCP_COOKIE_ENCRYPTION_KEY,
+      credential: this.ctx.props.uploadCredential,
+      account: this.ctx.props.accountId
+    }
+    const issuer = assetUploadIssuer(request.method, path)
+    const upload = await assetUploadAuthorization(request, path, uploadContext)
+    if (
+      upload &&
+      (!upload.token || upload.token === apiToken || upload.token === uploadContext.credential)
+    ) {
       return new Response(
         'This endpoint requires an upload JWT. Get one from the Pages upload-token or Workers assets-upload-session endpoint, then pass it as Authorization: Bearer <upload JWT>.',
         { status: 401, headers: { [NOT_SENT_HEADER]: '1' } }
@@ -144,12 +159,15 @@ export class GlobalOutbound extends WorkerEntrypoint<Env, GlobalOutboundProps> {
     // Rebuild from entries: in workerd, a copy made with new Headers(request.headers)
     // lost every header but Authorization when fetchWithRetry copied it again.
     const headers = new Headers([
-      ...[...request.headers].filter(([name]) => name.toLowerCase() !== 'authorization'),
+      ...[...request.headers].filter(([name]) => {
+        const lower = name.toLowerCase()
+        return issuer ? lower === 'content-type' || lower === 'accept' : lower !== 'authorization'
+      }),
       ['Authorization', `Bearer ${upload?.token ?? apiToken}`]
     ])
     const authedRequest = new Request(request, {
       headers,
-      redirect: upload ? 'manual' : request.redirect
+      redirect: upload || issuer ? 'manual' : request.redirect
     })
     // No 429 is retried here: the sandbox waits out rate limits, where the wait
     // holds back the run's other requests and counts against its wait budget.
@@ -158,7 +176,7 @@ export class GlobalOutbound extends WorkerEntrypoint<Env, GlobalOutboundProps> {
       retryRateLimited: false,
       ...(upload && { maxRetries: 0 })
     })
-    if (upload && [301, 302, 303, 307, 308].includes(response.status)) {
+    if ((upload || issuer) && [301, 302, 303, 307, 308].includes(response.status)) {
       const redirectHeaders = new Headers(response.headers)
       redirectHeaders.delete('Location')
       return new Response(response.body, { status: response.status, headers: redirectHeaders })
@@ -166,7 +184,10 @@ export class GlobalOutbound extends WorkerEntrypoint<Env, GlobalOutboundProps> {
 
     // What the response's rate limits ask of the run: the sandbox holds its
     // next requests back for it, and tells the agent about a 429.
-    const noticed = await withRateLimitNotice(response, request.method, path)
+    const result = issuer
+      ? await bindAssetUploadResponse(response, issuer, uploadContext)
+      : response
+    const noticed = await withRateLimitNotice(result, request.method, path)
     if (upload) {
       return noticed
     }
@@ -190,6 +211,7 @@ async function runExecute(
   code: string,
   accountId: string | undefined,
   apiToken: string,
+  uploadCredential: string,
   unresolvedAccountMessage: string,
   connection: Connection,
   confirmedSubscription?: SubscriptionKey
@@ -212,6 +234,8 @@ async function runExecute(
     globalOutbound: exports.GlobalOutbound({
       props: {
         apiToken,
+        uploadCredential,
+        accountId,
         fetchWithRetryCaller: 'codemode_execute_tool_call',
         connection,
         ...(confirmedSubscription && { confirmedSubscription })
@@ -705,7 +729,7 @@ To turn on a product for an account, such as R2, create an account subscription:
 Your code must be an async arrow function that returns the result.
 A failed request throws an Error naming the method, path, HTTP status and Cloudflare's errors. For HTTP 401/403 on a request using the MCP connection, it also says which permission the endpoint needs and whether reconnecting will help. Requests slow down by themselves near a rate limit. For HTTP 429 the error says how long Cloudflare asks to wait; until then, requests under the same limit are not sent and throw too, so stop instead of catching and continuing.
 
-For static assets, first get a JWT using the Pages project's GET upload-token or the Worker's POST assets-upload-session endpoint. Pass that JWT as Authorization: Bearer <upload JWT> only to the Pages asset POSTs (check-missing, upload, upsert-hashes) or the Workers assets/upload POST (multipart FormData with query: { base64: true }). Do not pass the JWT as authorization when creating a deployment or Worker version; the Workers upload completion JWT goes in version metadata at assets.jwt. An upload JWT refusal is not an MCP OAuth scope challenge.
+For static assets, first get result.jwt using the Pages project's GET upload-token or the Worker's POST assets-upload-session endpoint on this MCP connection. Treat it as opaque. Pass it unchanged as Authorization: Bearer <upload JWT> only to the Pages asset POSTs (check-missing, upload, upsert-hashes) or the Workers assets/upload POST (multipart FormData with query: { base64: true }). Do not pass the JWT as authorization when creating a deployment or Worker version; the Workers completion JWT (including a session with empty buckets) goes in version metadata at assets.jwt. An upload JWT refusal is not an MCP OAuth scope challenge.
 
 Example: Worker with bindings (a multipart/form-data upload):
 async () => {
@@ -747,7 +771,8 @@ export function registerExecuteTool(
   props: AuthProps,
   truncateByDefault: boolean,
   connection: Connection,
-  scopeChallenge: ScopeChallenge
+  scopeChallenge: ScopeChallenge,
+  uploadCredential: string
 ): void {
   const apiToken = props.accessToken
 
@@ -782,6 +807,7 @@ export function registerExecuteTool(
           code,
           effectiveAccountId,
           apiToken,
+          uploadCredential,
           missingAccountMessage(props, ACCOUNT_DISCOVERY_GUIDANCE),
           connection,
           confirmed

@@ -307,7 +307,7 @@ describe('execute: how headers are sent', () => {
     const project = `/accounts/${ACCOUNT}/pages/projects/site`
     const { received, isError, text } = await run(
       `async () => {
-        const { result } = await cloudflare.request({ method: "GET", path: "${project}/upload-token" });
+        const { result } = await cloudflare.request({ method: "GET", path: "${project}/upload-token", headers: { "X-Auth-Email": "unused@example.test" } });
         const headers = { Authorization: "Bearer " + result.jwt };
         const { result: missing } = await cloudflare.request({ method: "POST", path: "/pages/assets/check-missing", headers, body: { hashes: ["file-hash"] } });
         await cloudflare.request({ method: "POST", path: "/pages/assets/upload", headers, body: missing.map(key => ({ key, value: "aGk=", metadata: { contentType: "text/plain" }, base64: true })) });
@@ -337,6 +337,7 @@ describe('execute: how headers are sent', () => {
       ['POST', '/pages/assets/upsert-hashes', `Bearer ${uploadJwt}`],
       ['POST', `${project}/deployments`, `Bearer ${API_TOKEN}`]
     ])
+    expect(received[0].headers.has('x-auth-email')).toBe(false)
     expect(JSON.parse(received[2].text)).toEqual([
       { key: 'file-hash', value: 'aGk=', metadata: { contentType: 'text/plain' }, base64: true }
     ])
@@ -390,6 +391,7 @@ describe('execute: how headers are sent', () => {
 
   it.each([
     ['missing', ''],
+    ['not minted by this connection', `headers: { Authorization: "Bearer ${uploadToken()}" },`],
     ['malformed', 'headers: { Authorization: "Bearer not-an-upload-token" },'],
     ['expired', `headers: { Authorization: "Bearer ${uploadToken('expired', -120)}" },`]
   ])('does not send an asset upload with a %s JWT', async (_, headers) => {
@@ -421,27 +423,41 @@ describe('execute: how headers are sent', () => {
 
   it('does not follow an upload redirect to a different path', async () => {
     const path = `/accounts/${ACCOUNT}/workers/assets/upload`
+    const mint = `/accounts/${ACCOUNT}/workers/scripts/site/assets-upload-session`
     const { received, text, isError } = await run(
-      `async () => cloudflare.request({ method: "POST", path: "${path}", query: { base64: true }, headers: { Authorization: "Bearer ${uploadToken()}" }, body: new FormData() })`,
-      (_, count) =>
-        count === 1
-          ? new HttpResponse(null, {
+      `async () => { const {result} = await cloudflare.request({method: 'POST', path: '${mint}', body: {manifest:{}}}); return cloudflare.request({ method: "POST", path: "${path}", query: { base64: true }, headers: { Authorization: "Bearer " + result.jwt }, body: new FormData() }) }`,
+      ({ path: called }) =>
+        called === mint
+          ? HttpResponse.json(cfSuccess({ jwt: uploadToken(), buckets: [['hash']] }))
+          : new HttpResponse(null, {
               status: 307,
               headers: { Location: `${API_BASE}/pages/assets/upload` }
             })
-          : HttpResponse.json(cfSuccess({}))
     )
-    expect(received.map(({ path }) => path)).toEqual([path])
+    expect(received.map(({ path }) => path)).toEqual([mint, path])
     expect(isError, text).toBe(true)
     expect(text).toContain('HTTP 307')
   })
 
-  it('does not replay an asset upload after an ambiguous network failure', async () => {
-    const { received, isError } = await run(
-      `async () => cloudflare.request({ method: "POST", path: "/pages/assets/upload", headers: { Authorization: "Bearer ${uploadToken()}" }, body: [] })`,
-      () => HttpResponse.error()
+  it('does not follow a redirect when obtaining an upload credential', async () => {
+    const mint = `/accounts/${ACCOUNT}/pages/projects/site/upload-token`
+    const { received, isError, text } = await run(
+      `async () => cloudflare.request({method: 'GET', path: '${mint}'})`,
+      () => new HttpResponse(null, { status: 307, headers: { Location: `${API_BASE}/zones` } })
     )
-    expect(received).toHaveLength(1)
+    expect(received.map(({ path }) => path)).toEqual([mint])
+    expect(isError).toBe(true)
+    expect(text).toContain('HTTP 307')
+  })
+
+  it('does not replay an asset upload after an ambiguous network failure', async () => {
+    const mint = `/accounts/${ACCOUNT}/pages/projects/site/upload-token`
+    const { received, isError } = await run(
+      `async () => { const {result} = await cloudflare.request({method: 'GET', path: '${mint}'}); return cloudflare.request({ method: "POST", path: "/pages/assets/upload", headers: { Authorization: "Bearer " + result.jwt }, body: [] }) }`,
+      ({ path }) =>
+        path === mint ? HttpResponse.json(cfSuccess({ jwt: uploadToken() })) : HttpResponse.error()
+    )
+    expect(received.map(({ path }) => path)).toEqual([mint, '/pages/assets/upload'])
     expect(isError).toBe(true)
   })
 
@@ -453,12 +469,15 @@ describe('execute: how headers are sent', () => {
   })
 
   it('reads a refused asset upload as Cloudflare sent it, without asking for a scope', async () => {
+    const mint = `/accounts/${ACCOUNT}/pages/projects/site/upload-token`
     const { text, isError } = await run(
-      `async () => cloudflare.request({ method: "POST", path: "/pages/assets/check-missing", headers: { Authorization: "Bearer ${uploadToken()}" }, body: {} })`,
-      () =>
-        HttpResponse.json(cfError([{ code: 8000013, message: 'Authorization failed' }]), {
-          status: 403
-        })
+      `async () => { const {result} = await cloudflare.request({method: 'GET', path: '${mint}'}); return cloudflare.request({ method: "POST", path: "/pages/assets/check-missing", headers: { Authorization: "Bearer " + result.jwt }, body: {} }) }`,
+      ({ path }) =>
+        path === mint
+          ? HttpResponse.json(cfSuccess({ jwt: uploadToken() }))
+          : HttpResponse.json(cfError([{ code: 8000013, message: 'Authorization failed' }]), {
+              status: 403
+            })
     )
     expect(isError).toBe(true)
     expect(text).toContain('8000013')
