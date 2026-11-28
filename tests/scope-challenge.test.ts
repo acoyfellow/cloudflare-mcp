@@ -117,9 +117,19 @@ describe('execute', () => {
   })
 
   it('does not request more OAuth scopes when the upload JWT is refused', async () => {
-    const token = await connectWithOAuth(BASELINE)
+    const token = await connectWithOAuth(BASELINE, {
+      id: '0123456789abcdef0123456789abcdef',
+      name: 'Test'
+    })
+    const mint = WORKERS_UPLOAD_PATH.replace(
+      '/assets/upload',
+      '/scripts/site/assets-upload-session'
+    )
     const uploadJwt = `eyJhbGciOiJIUzI1NiJ9.${btoa(JSON.stringify({ exp: Math.floor(Date.now() / 1000) + 300 })).replace(/=+$/, '')}.signature`
     server.use(
+      http.post(`${API_BASE}${mint}`, () =>
+        HttpResponse.json(cfSuccess({ jwt: uploadJwt, buckets: [['hash']] }))
+      ),
       http.post(`${API_BASE}${WORKERS_UPLOAD_PATH}`, ({ request }) => {
         expect(request.headers.get('Authorization')).toBe(`Bearer ${uploadJwt}`)
         return HttpResponse.json(cfError([{ code: 10000, message: 'Authentication error' }]), {
@@ -129,7 +139,7 @@ describe('execute', () => {
     )
     const response = await executeModern(
       token,
-      `async () => cloudflare.request({ method: "POST", path: "${WORKERS_UPLOAD_PATH}", query: { base64: true }, headers: { Authorization: "Bearer ${uploadJwt}" }, body: new FormData() })`
+      `async () => { const {result} = await cloudflare.request({method: 'POST', path: '${mint}', body: {manifest:{}}}); return cloudflare.request({ method: "POST", path: "${WORKERS_UPLOAD_PATH}", query: { base64: true }, headers: { Authorization: "Bearer " + result.jwt }, body: new FormData() }) }`
     )
     const body = await parseMcpResult(response)
     expect(response.status).toBe(200)
@@ -137,6 +147,72 @@ describe('execute', () => {
     expect(body.result?._meta).not.toHaveProperty('mcp/www_authenticate')
     expect(body.result?.isError).toBe(true)
     expect(toolText(body)).toMatch(/HTTP 401[\s\S]*10000/)
+  })
+
+  it('allows a minted handle across calls only under the issuing MCP credential', async () => {
+    const account = { id: '0123456789abcdef0123456789abcdef', name: 'Test' }
+    const first = await connectWithOAuth(BASELINE, account)
+    const second = await connectWithOAuth(BASELINE, account)
+    const mint = `/accounts/${account.id}/pages/projects/site/upload-token`
+    const path = '/pages/assets/check-missing'
+    let uploads = 0
+    server.use(
+      http.get(`${API_BASE}${mint}`, () => HttpResponse.json(cfSuccess({ jwt: 'issued-token' }))),
+      http.post(`${API_BASE}${path}`, ({ request }) => {
+        uploads++
+        expect(request.headers.get('authorization')).toBe('Bearer issued-token')
+        return HttpResponse.json(cfSuccess(['fresh-hash']))
+      })
+    )
+    const handle = toolText(
+      await parseMcpResult(
+        await executeModern(
+          first,
+          `async () => (await cloudflare.request({method:'GET',path:'${mint}'})).result.jwt`
+        )
+      )
+    )
+    expect(handle.startsWith('mcpau1.')).toBe(true)
+    const code = `async () => cloudflare.request({method:'POST',path:'${path}',headers:{Authorization:${JSON.stringify('Bearer ' + handle)}},body:{hashes:['fresh-hash']}})`
+    const denied = await parseMcpResult(await executeModern(second, code))
+    expect(denied.result?.isError).toBe(true)
+    expect(toolText(denied)).toContain('request not sent')
+    expect(uploads).toBe(0)
+    const allowed = await parseMcpResult(await executeModern(first, code))
+    expect(toolText(allowed)).toContain('fresh-hash')
+    expect(uploads).toBe(1)
+  })
+
+  it('seals Workers upload session handles in direct tools (?codemode=false) too', async () => {
+    const account = { id: '0123456789abcdef0123456789abcdef', name: 'Test' }
+    const token = await connectWithOAuth(BASELINE, account)
+    const mint = `/accounts/${account.id}/workers/scripts/site/assets-upload-session`
+    const uploadJwt = 'cfwau_direct-tool-secret'
+    server.use(
+      http.post(`${API_BASE}${mint}`, () =>
+        HttpResponse.json(cfSuccess({ jwt: uploadJwt, buckets: [['h1']] }))
+      )
+    )
+    const response = await exports.default.fetch(
+      modernMcpRequest(
+        token,
+        'tools/call',
+        {
+          name: 'workers_assets_upload_createSession',
+          arguments: {
+            path: { account_id: account.id, script_name: 'site' },
+            body: { manifest: { '/index.html': { hash: 'h1', size: 2 } } }
+          }
+        },
+        { url: `${MCP_URL}?codemode=false` }
+      )
+    )
+    const parsed = await parseMcpResult(response)
+    expect(parsed.result?.isError).not.toBe(true)
+    const text = toolText(parsed)
+    expect(text).not.toContain(uploadJwt)
+    const body = JSON.parse(text) as { result: { jwt: string } }
+    expect(body.result.jwt.startsWith('mcpau1.')).toBe(true)
   })
 
   it('does not challenge a 401 when the connection holds an accepted scope', async () => {

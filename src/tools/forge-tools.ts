@@ -32,6 +32,13 @@ import type { CallPlan } from '../forge-tools/plan'
 import { FORGE_ACCOUNT_DISCOVERY_GUIDANCE, PERMISSIONS_EXTENSION } from '../forge-tools/policy'
 import { policyRefusalHint, subscriptionCreate } from '../policy-guards'
 import { DECLINED_HINT, askToConfirm, canConfirm, confirmationOf } from '../charge-confirmation'
+import {
+  ALLOWED_ASSET_HEADERS,
+  STRIPPED_AUTH_HEADERS,
+  assetUploadIssuer,
+  bindAssetUploadResponse,
+  canonicalApiPath
+} from '../asset-upload-token'
 
 /** The forge tools service, which holds the generated tools (`src/forge-tools/worker.ts`). */
 function forgeTools() {
@@ -63,6 +70,7 @@ export function registerForgeTools(
   formatResult: FormatToolResult,
   connection: Connection,
   scopeChallenge: ScopeChallenge,
+  uploadCredential: string,
   { outputSchema = false }: { outputSchema?: boolean } = {}
 ): void {
   server.server.setRequestHandler('tools/list', async (_request, ctx) => ({
@@ -101,6 +109,7 @@ export function registerForgeTools(
         result = await callForgeTool(name, plan, props, formatResult, ctx, {
           connection,
           scopeChallenge,
+          uploadCredential,
           structured: outputSchema && isModern(ctx)
         })
       }
@@ -122,8 +131,14 @@ async function callForgeTool(
   {
     connection,
     scopeChallenge,
+    uploadCredential,
     structured
-  }: { connection: Connection; scopeChallenge: ScopeChallenge; structured: boolean }
+  }: {
+    connection: Connection
+    scopeChallenge: ScopeChallenge
+    uploadCredential: string
+    structured: boolean
+  }
 ): Promise<CallToolResult | InputRequiredResult> {
   switch (plan.kind) {
     case 'unknown':
@@ -155,15 +170,53 @@ async function callForgeTool(
     return toolError(refusal)
   }
 
-  const response = await fetchWithRetry(
-    plan.url,
+  const apiBase = new URL(env.CLOUDFLARE_API_BASE)
+  const plannedUrl = new URL(plan.url)
+  const basePath = apiBase.pathname.replace(/\/$/, '')
+  const apiPath =
+    plannedUrl.origin === apiBase.origin
+      ? canonicalApiPath(plannedUrl.pathname, basePath)
+      : undefined
+  if (apiPath === undefined) {
+    return toolError('Forbidden: request is outside the Cloudflare API base URL.')
+  }
+  const issuer = assetUploadIssuer(plan.method, apiPath)
+  const outboundUrl = issuer
+    ? `${apiBase.origin}${basePath}${issuer.path}${plannedUrl.search}`
+    : plan.url
+  const outboundHeaders = Object.fromEntries(
+    Object.entries(plan.headers).filter(([headerName]) => {
+      const lower = headerName.toLowerCase()
+      return issuer ? ALLOWED_ASSET_HEADERS.has(lower) : !STRIPPED_AUTH_HEADERS.has(lower)
+    })
+  )
+
+  const rawResponse = await fetchWithRetry(
+    outboundUrl,
     {
       method: plan.method,
-      headers: { ...plan.headers, authorization: `Bearer ${props.accessToken}` },
-      body: plan.body
+      headers: { ...outboundHeaders, authorization: `Bearer ${props.accessToken}` },
+      body: plan.body,
+      ...(issuer && { redirect: 'manual' })
     },
     { caller: 'forge_tool_call' }
   )
+  let response = rawResponse
+  if (issuer && [301, 302, 303, 307, 308].includes(rawResponse.status)) {
+    const redirectHeaders = new Headers(rawResponse.headers)
+    redirectHeaders.delete('Location')
+    response = new Response(rawResponse.body, {
+      status: rawResponse.status,
+      headers: redirectHeaders
+    })
+  } else if (issuer) {
+    response = await bindAssetUploadResponse(rawResponse, issuer, {
+      secret: env.MCP_COOKIE_ENCRYPTION_KEY,
+      credential: uploadCredential,
+      resource: env.MCP_RESOURCE,
+      account: plan.accountId
+    })
+  }
   // A 429's headers say how long to wait; the agent only sees the body.
   const rateLimit = rateLimitHint(response.status, response.headers)
   const body = await readResponse(response)
@@ -185,7 +238,7 @@ async function callForgeTool(
   const toolResult = apiCallResult(
     {
       method: plan.method,
-      path: new URL(plan.url).pathname.slice(new URL(env.CLOUDFLARE_API_BASE).pathname.length),
+      path: issuer?.path ?? apiPath,
       template: plan.template,
       permissions: acceptedPermissions({ [PERMISSIONS_EXTENSION]: plan.permissions }),
       status: response.status,

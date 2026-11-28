@@ -44,6 +44,7 @@ export interface ServerOptions {
 
 /** What one authenticated request brings besides its credentials. */
 export interface RequestContext {
+  readonly uploadCredential?: string
   /** What the request's token is allowed to do, for explaining refused API calls. */
   readonly connection: Connection
   /** Where tools record a scope the request needs, for a step-up challenge. */
@@ -72,7 +73,7 @@ export function createServer(
     experimentalOutputSchema = false,
     truncateToolResult = codemode
   }: ServerOptions = {},
-  { connection, scopeChallenge, events }: RequestContext = directRequestContext()
+  { connection, scopeChallenge, events, uploadCredential }: RequestContext = directRequestContext()
 ): McpServer {
   const server = new McpServer(SERVER_INFO)
   // The tool set is fixed for the life of each per-request server, so this
@@ -86,9 +87,17 @@ export function createServer(
   }
   if (!codemode) {
     const formatResult = truncateToolResult ? truncateResponse : stringifyResponse
-    registerForgeTools(server, props, formatResult, connection, scopeChallenge, {
-      outputSchema: experimentalOutputSchema
-    })
+    registerForgeTools(
+      server,
+      props,
+      formatResult,
+      connection,
+      scopeChallenge,
+      uploadCredential ?? props.accessToken,
+      {
+        outputSchema: experimentalOutputSchema
+      }
+    )
     return server
   }
 
@@ -97,7 +106,14 @@ export function createServer(
   attachMetrics(server, props)
   registerDocsTool(server)
   registerSearchTool(server, truncateToolResult)
-  registerExecuteTool(server, props, truncateToolResult, connection, scopeChallenge)
+  registerExecuteTool(
+    server,
+    props,
+    truncateToolResult,
+    connection,
+    scopeChallenge,
+    uploadCredential ?? props.accessToken
+  )
   registerWhoamiTool(server, props)
   registerSubmitFeedbackTool(server, props)
 

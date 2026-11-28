@@ -167,7 +167,11 @@ The core innovation: instead of 2,500 MCP tools (~244K tokens), two tools handle
 
 ### Asset upload tokens
 
-`GlobalOutbound` checks the configured API origin and base path before selecting credentials for any `execute` request. The four asset upload POSTs (`/pages/assets/check-missing`, `/pages/assets/upload`, `/pages/assets/upsert-hashes`, `/accounts/{account_id}/workers/assets/upload`) require the upload JWT rather than the MCP session token. `src/asset-upload-token.ts` checks shape and expiry; the upload API owns signature and upload-scope validation. The proxy rejects missing or unusable JWTs without sending the request, does not follow redirects or retry network failures, and skips MCP scope refusal review for these requests. All other requests keep session authentication and policy checks.
+`src/asset-upload-token.ts` binds Pages and Workers static asset uploads to the MCP credential that opened the upload session:
+
+- **Minting:** Successful Pages `upload-token` and Workers `assets-upload-session` responses (in `execute` and direct tools) have `result.jwt` sealed to the current MCP credential, resource, product, and account. Workers completion JWTs (`buckets: []`) pass through unchanged.
+- **Uploading:** The four asset upload POSTs (`/pages/assets/check-missing`, `/pages/assets/upload`, `/pages/assets/upsert-hashes`, `/accounts/{account_id}/workers/assets/upload`) accept only a matching sealed handle and forward the unsealed upload JWT. Missing, raw, expired, tampered, or mismatched handles are rejected without sending.
+- **Guardrails:** `GlobalOutbound` canonicalizes paths against the configured API base, strips caller auth headers globally (allowing only `Content-Type` and `Accept` on mint and upload), disables redirects on mint and upload, and skips network retries and OAuth scope challenges on upload.
 
 ### Worker Loader API
 

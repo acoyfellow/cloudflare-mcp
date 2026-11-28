@@ -184,7 +184,9 @@ In Code Mode, mint the upload JWT with the MCP connection's credentials, then pa
 | Pages | `GET /accounts/{id}/pages/projects/{project}/upload-token` | `POST /pages/assets/check-missing`, `/pages/assets/upload`, and `/pages/assets/upsert-hashes` | Create the Pages deployment with the multipart manifest. |
 | Workers | `POST /accounts/{id}/workers/scripts/{script}/assets-upload-session` | `POST /accounts/{id}/workers/assets/upload?base64=true` with base64 file bytes in multipart `FormData` | Create the Worker version with the completion JWT in multipart metadata at `assets.jwt`. |
 
-The proxy does not substitute the MCP credential for a missing or unusable upload JWT, follow upload redirects, or retry ambiguous network failures. Cloudflare validates the JWT and its upload scope. An upload authentication error does not prompt an MCP OAuth reconnect; use a fresh JWT for the intended project or Worker instead. Do not return JWTs in tool output or logs.
+Treat `result.jwt` as opaque. For an upload, the proxy returns a sealed bearer that only the same authenticated MCP credential can use for that product and account. It works across `execute` calls, not directly against the Cloudflare API. If your MCP credential changes or an hour elapses, open a fresh upload session. Workers completion JWTs (including a session with empty `buckets`) pass through unchanged for version metadata.
+
+The proxy does not substitute the MCP credential for a missing or unusable upload bearer, follow upload redirects, or retry ambiguous network failures. Cloudflare still validates the underlying JWT and project permissions. An upload refusal does not prompt an MCP OAuth reconnect. Do not log or return either kind of bearer to the model.
 
 ### GraphQL Analytics API
 

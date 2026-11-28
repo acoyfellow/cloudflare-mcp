@@ -238,6 +238,7 @@ export async function handleAuthenticatedMcpRequest(
   const context: RequestContext = {
     connection,
     scopeChallenge,
+    uploadCredential: auth?.token ?? props.accessToken,
     ...(env && {
       events: {
         env,

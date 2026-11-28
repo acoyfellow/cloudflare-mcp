@@ -20,7 +20,14 @@ import { authorize, explainRefusal, isCatalogScope } from '../api-permissions'
 import { MISSING_SCOPE_HEADER, REFUSAL_HINT_HEADER, reviewResponse } from '../api-refusals'
 import { policyRefusalHint, sameSubscription, subscriptionCreate } from '../policy-guards'
 import type { SubscriptionKey } from '../policy-guards'
-import { assetUploadAuthorization } from '../asset-upload-token'
+import {
+  ALLOWED_ASSET_HEADERS,
+  STRIPPED_AUTH_HEADERS,
+  assetUploadAuthorization,
+  assetUploadIssuer,
+  bindAssetUploadResponse,
+  canonicalApiPath
+} from '../asset-upload-token'
 import {
   DECLINED_HINT,
   NEEDS_CONFIRMATION_HEADER,
@@ -83,6 +90,8 @@ type Execution = z.infer<typeof Evaluation>
 
 type GlobalOutboundProps = {
   apiToken: string
+  uploadCredential: string
+  accountId?: string
   fetchWithRetryCaller: string
   connection: Connection
   /** The subscription the user confirmed for this run, the one chargeable write it may send. */
@@ -103,10 +112,11 @@ export class GlobalOutbound extends WorkerEntrypoint<Env, GlobalOutboundProps> {
     const apiBase = new URL(this.env.CLOUDFLARE_API_BASE)
     const requested = new URL(request.url)
     const basePath = apiBase.pathname.replace(/\/$/, '')
-    if (
-      requested.origin !== apiBase.origin ||
-      (requested.pathname !== basePath && !requested.pathname.startsWith(`${basePath}/`))
-    ) {
+    const path =
+      requested.origin === apiBase.origin
+        ? canonicalApiPath(requested.pathname, basePath)
+        : undefined
+    if (path === undefined) {
       return new Response('Forbidden: request is outside the Cloudflare API base URL.', {
         status: 403,
         headers: { [NOT_SENT_HEADER]: '1' }
@@ -130,12 +140,27 @@ export class GlobalOutbound extends WorkerEntrypoint<Env, GlobalOutboundProps> {
         }
       )
     }
-    const path = requested.pathname.slice(basePath.length)
     const { apiToken } = this.ctx.props
-    const upload = assetUploadAuthorization(request, path, apiToken)
-    if (upload && !upload.token) {
+    const uploadContext = {
+      secret: this.env.MCP_COOKIE_ENCRYPTION_KEY,
+      credential: this.ctx.props.uploadCredential,
+      resource: this.env.MCP_RESOURCE,
+      account: this.ctx.props.accountId
+    }
+    const issuer = assetUploadIssuer(request.method, path)
+    if (issuer && uploadContext.account && uploadContext.account.toLowerCase() !== issuer.account) {
       return new Response(
-        'This endpoint requires an upload JWT. Get one from the Pages upload-token or Workers assets-upload-session endpoint, then pass it as Authorization: Bearer <upload JWT>.',
+        'This upload session targets a different account than the active account_id. Pass the matching account_id to target that account.',
+        { status: 403, headers: { [NOT_SENT_HEADER]: '1' } }
+      )
+    }
+    const upload = await assetUploadAuthorization(request, path, uploadContext)
+    if (
+      upload &&
+      (!upload.token || upload.token === apiToken || upload.token === uploadContext.credential)
+    ) {
+      return new Response(
+        'This endpoint requires an upload JWT minted on this MCP connection. Call the Pages upload-token or Workers assets-upload-session endpoint first, treat result.jwt as opaque, and pass it unchanged as Authorization: Bearer <result.jwt>.',
         { status: 401, headers: { [NOT_SENT_HEADER]: '1' } }
       )
     }
@@ -144,13 +169,30 @@ export class GlobalOutbound extends WorkerEntrypoint<Env, GlobalOutboundProps> {
     // Rebuild from entries: in workerd, a copy made with new Headers(request.headers)
     // lost every header but Authorization when fetchWithRetry copied it again.
     const headers = new Headers([
-      ...[...request.headers].filter(([name]) => name.toLowerCase() !== 'authorization'),
+      ...[...request.headers].filter(([name]) => {
+        const lower = name.toLowerCase()
+        return issuer || upload
+          ? ALLOWED_ASSET_HEADERS.has(lower)
+          : !STRIPPED_AUTH_HEADERS.has(lower)
+      }),
       ['Authorization', `Bearer ${upload?.token ?? apiToken}`]
     ])
-    const authedRequest = new Request(request, {
-      headers,
-      redirect: upload ? 'manual' : request.redirect
-    })
+    const canonicalPath = issuer?.path ?? upload?.path
+    const outboundUrl = canonicalPath
+      ? `${apiBase.origin}${basePath}${canonicalPath}${requested.search}`
+      : request.url
+    const authedRequest =
+      outboundUrl === request.url
+        ? new Request(request, {
+            headers,
+            redirect: upload || issuer ? 'manual' : request.redirect
+          })
+        : new Request(outboundUrl, {
+            method: request.method,
+            headers,
+            body: request.method === 'GET' || request.method === 'HEAD' ? undefined : request.body,
+            redirect: 'manual'
+          })
     // No 429 is retried here: the sandbox waits out rate limits, where the wait
     // holds back the run's other requests and counts against its wait budget.
     const response = await fetchWithRetry(authedRequest, undefined, {
@@ -158,7 +200,7 @@ export class GlobalOutbound extends WorkerEntrypoint<Env, GlobalOutboundProps> {
       retryRateLimited: false,
       ...(upload && { maxRetries: 0 })
     })
-    if (upload && [301, 302, 303, 307, 308].includes(response.status)) {
+    if ((upload || issuer) && [301, 302, 303, 307, 308].includes(response.status)) {
       const redirectHeaders = new Headers(response.headers)
       redirectHeaders.delete('Location')
       return new Response(response.body, { status: response.status, headers: redirectHeaders })
@@ -166,7 +208,23 @@ export class GlobalOutbound extends WorkerEntrypoint<Env, GlobalOutboundProps> {
 
     // What the response's rate limits ask of the run: the sandbox holds its
     // next requests back for it, and tells the agent about a 429.
-    const noticed = await withRateLimitNotice(response, request.method, path)
+    const responsePath = canonicalPath ?? path
+    let result = response
+    if (issuer) {
+      try {
+        result = await bindAssetUploadResponse(response, issuer, uploadContext)
+      } catch (error) {
+        const errorHeaders = new Headers({ 'Cache-Control': 'no-store' })
+        const ray = response.headers.get('cf-ray')
+        if (ray) {
+          errorHeaders.set('cf-ray', ray)
+        }
+        const message =
+          error instanceof Error ? error.message : 'Unexpected asset upload session response'
+        return new Response(message, { status: 502, headers: errorHeaders })
+      }
+    }
+    const noticed = await withRateLimitNotice(result, request.method, responsePath)
     if (upload) {
       return noticed
     }
@@ -174,7 +232,7 @@ export class GlobalOutbound extends WorkerEntrypoint<Env, GlobalOutboundProps> {
     // Cloudflare's 401/403 bodies don't say why, and some lists come back empty
     // instead of refused. Report both as refusals with an explanation the
     // sandbox puts in the error it throws, so it survives the code catching it.
-    return reviewResponse(noticed, this.ctx.props.connection, request.method, path)
+    return reviewResponse(noticed, this.ctx.props.connection, request.method, responsePath)
   }
 }
 
@@ -190,6 +248,7 @@ async function runExecute(
   code: string,
   accountId: string | undefined,
   apiToken: string,
+  uploadCredential: string,
   unresolvedAccountMessage: string,
   connection: Connection,
   confirmedSubscription?: SubscriptionKey
@@ -212,6 +271,8 @@ async function runExecute(
     globalOutbound: exports.GlobalOutbound({
       props: {
         apiToken,
+        uploadCredential,
+        accountId,
         fetchWithRetryCaller: 'codemode_execute_tool_call',
         connection,
         ...(confirmedSubscription && { confirmedSubscription })
@@ -705,7 +766,7 @@ To turn on a product for an account, such as R2, create an account subscription:
 Your code must be an async arrow function that returns the result.
 A failed request throws an Error naming the method, path, HTTP status and Cloudflare's errors. For HTTP 401/403 on a request using the MCP connection, it also says which permission the endpoint needs and whether reconnecting will help. Requests slow down by themselves near a rate limit. For HTTP 429 the error says how long Cloudflare asks to wait; until then, requests under the same limit are not sent and throw too, so stop instead of catching and continuing.
 
-For static assets, first get a JWT using the Pages project's GET upload-token or the Worker's POST assets-upload-session endpoint. Pass that JWT as Authorization: Bearer <upload JWT> only to the Pages asset POSTs (check-missing, upload, upsert-hashes) or the Workers assets/upload POST (multipart FormData with query: { base64: true }). Do not pass the JWT as authorization when creating a deployment or Worker version; the Workers upload completion JWT goes in version metadata at assets.jwt. An upload JWT refusal is not an MCP OAuth scope challenge.
+For Pages/Workers static asset uploads, pass the opaque result.jwt minted on this connection (upload-token or assets-upload-session) unchanged as Authorization: Bearer <result.jwt> on the asset upload POSTs.
 
 Example: Worker with bindings (a multipart/form-data upload):
 async () => {
@@ -747,7 +808,8 @@ export function registerExecuteTool(
   props: AuthProps,
   truncateByDefault: boolean,
   connection: Connection,
-  scopeChallenge: ScopeChallenge
+  scopeChallenge: ScopeChallenge,
+  uploadCredential: string
 ): void {
   const apiToken = props.accessToken
 
@@ -782,6 +844,7 @@ export function registerExecuteTool(
           code,
           effectiveAccountId,
           apiToken,
+          uploadCredential,
           missingAccountMessage(props, ACCOUNT_DISCOVERY_GUIDANCE),
           connection,
           confirmed
